@@ -1,52 +1,33 @@
 import discord
-import json
 import os
+import sys
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
+
+# Add root directory to sys.path to import shared_database
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from shared_database import SharedDatabase
 
 # ── Load token from .env ──────────────────────────────────────────────────────
 load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN")
 
-# ── JSON file paths ───────────────────────────────────────────────────────────
-GAMES_FILE   = "games.json"
-WINS_FILE    = "wins.json"
-SETTINGS_FILE = "settings.json"
-
-# ── JSON helpers ──────────────────────────────────────────────────────────────
-def load_json(path: str, default):
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return default
-
-def save_json(path: str, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-
 # ── Bot setup ─────────────────────────────────────────────────────────────────
 intents = discord.Intents.all()
 intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
+bot.db = SharedDatabase()
 
 # ── on_ready ──────────────────────────────────────────────────────────────────
 @bot.event
 async def on_ready():
-    # Ensure JSON files exist with defaults
-    if not os.path.exists(GAMES_FILE):
-        save_json(GAMES_FILE, [])
-    if not os.path.exists(WINS_FILE):
-        save_json(WINS_FILE, {})
-    if not os.path.exists(SETTINGS_FILE):
-        save_json(SETTINGS_FILE, [])
-
     await bot.tree.sync()
     print(f"Logged in as {bot.user} and commands synced.")
 
 # ── Game helpers ──────────────────────────────────────────────────────────────
 def get_game_list() -> list[str]:
-    return load_json(GAMES_FILE, [])
+    return bot.db.get_game_list()
 
 async def game_autocomplete(interaction: discord.Interaction, current: str):
     games = get_game_list()
@@ -57,22 +38,14 @@ async def game_autocomplete(interaction: discord.Interaction, current: str):
 
 # ── Win helpers ───────────────────────────────────────────────────────────────
 def get_wins() -> dict:
-    return load_json(WINS_FILE, {})
+    return bot.db.get_wins()
 
 def get_user_wins(user_id: int, game: str) -> int:
     wins = get_wins()
     return wins.get(str(user_id), {}).get(game.lower(), 0)
 
 def update_user_wins(user_id: int, game: str, delta: int) -> int:
-    wins = get_wins()
-    uid = str(user_id)
-    g = game.lower()
-    if uid not in wins:
-        wins[uid] = {}
-    wins[uid][g] = max(0, wins[uid].get(g, 0) + delta)
-    new_total = wins[uid][g]
-    save_json(WINS_FILE, wins)
-    return new_total
+    return bot.db.update_user_wins(user_id, game.lower(), delta)
 
 # ── Role reward helper ────────────────────────────────────────────────────────
 async def check_and_update_roles(member: discord.Member, channel: discord.TextChannel = None):
@@ -86,7 +59,7 @@ async def check_and_update_roles(member: discord.Member, channel: discord.TextCh
     counts = [user_wins.get(g, 0) for g in all_games]
     min_wins = min(counts) if counts else 0
 
-    reward_tiers = load_json(SETTINGS_FILE, [])
+    reward_tiers = bot.db.get_reward_tiers()
     # tiers sorted descending by threshold
     reward_tiers_sorted = sorted(reward_tiers, key=lambda x: x["threshold"], reverse=True)
 
@@ -135,11 +108,7 @@ async def setup(interaction: discord.Interaction, role: discord.Role, threshold:
         color=discord.Color.blue()
     ))
 
-    tiers = load_json(SETTINGS_FILE, [])
-    # Remove existing entry for this role if present
-    tiers = [t for t in tiers if t["role_id"] != role.id]
-    tiers.append({"role_id": role.id, "threshold": threshold})
-    save_json(SETTINGS_FILE, tiers)
+    bot.db.add_reward_tier(role.id, threshold)
 
     await interaction.edit_original_response(embed=discord.Embed(
         description=f"✅ {role.mention} set to **{threshold}** wins.",
@@ -155,8 +124,7 @@ async def game_add(interaction: discord.Interaction, name: str):
     games = get_game_list()
     name_lower = name.lower()
     if name_lower not in games:
-        games.append(name_lower)
-        save_json(GAMES_FILE, games)
+        bot.db.add_game(name_lower)
     await interaction.response.send_message(embed=discord.Embed(
         description=f"✅ Added **{name_lower}**",
         color=discord.Color.green()
@@ -168,13 +136,7 @@ async def game_add(interaction: discord.Interaction, name: str):
 async def game_remove(interaction: discord.Interaction, name: str):
     games = get_game_list()
     if name in games:
-        games.remove(name)
-        save_json(GAMES_FILE, games)
-        # Also remove wins for that game
-        wins = get_wins()
-        for uid in wins:
-            wins[uid].pop(name, None)
-        save_json(WINS_FILE, wins)
+        bot.db.remove_game(name)
     await interaction.response.send_message(embed=discord.Embed(
         description=f"❌ Removed **{name}**",
         color=discord.Color.red()
@@ -195,7 +157,7 @@ bot.tree.add_command(game_group)
 # ── Next threshold helper ────────────────────────────────────────────────────
 def get_next_threshold(current_wins: int) -> int | None:
     """Return the lowest threshold the user hasn't hit yet, or None if all done."""
-    tiers = load_json(SETTINGS_FILE, [])
+    tiers = bot.db.get_reward_tiers()
     thresholds = sorted(t["threshold"] for t in tiers)
     for t in thresholds:
         if current_wins < t:
